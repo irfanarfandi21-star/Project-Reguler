@@ -1,0 +1,415 @@
+import io
+import time
+from pathlib import Path
+from datetime import datetime
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+st.set_page_config(page_title="Smart Service System", page_icon="🔎", layout="wide", initial_sidebar_state="expanded")
+
+st.markdown("""
+<style>
+.main {background:#f6f8fc}
+[data-testid="stMetric"] {background:white;padding:14px;border-radius:12px;border:1px solid #e8edf5}
+.hero {padding:22px 26px;border-radius:16px;color:white;background:linear-gradient(120deg,#142d4e,#2367a8);margin-bottom:18px}
+.hero h1 {margin:0;font-size:29px}.hero p {margin:7px 0 0;opacity:.9}
+</style>
+""", unsafe_allow_html=True)
+
+DEFAULT_FILE = Path(__file__).with_name("data_project.xlsx")
+SLA_COLS = ["SLA 7 Days", "SLA 9 Days", "SLA 16 Days (BA)", "SLA 30 Days (BA)"]
+AGING_COLS = ["Aging WO KPI (berjalan)", "Aging SLA (Tidak melihat hold)", "Aging ATP"]
+
+@st.cache_data(ttl=300, show_spinner="Mengambil dataset spreadsheet online...")
+def load_online_spreadsheet(url, file_type, sheet_name):
+    """Load a public Google Sheets/CSV/XLSX URL. Cache for 5 minutes."""
+    import re
+    import requests
+
+    clean_url = url.strip()
+    # Convert a standard Google Sheets edit/share URL to its export endpoint.
+    match = re.search(r"docs\\.google\\.com/spreadsheets/d/([a-zA-Z0-9-_]+)", clean_url)
+    if match:
+        sheet_id = match.group(1)
+        gid_match = re.search(r"(?:[?&#])gid=([0-9]+)", clean_url)
+        gid = gid_match.group(1) if gid_match else "0"
+        if file_type == "CSV":
+            clean_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+        else:
+            clean_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=xlsx"
+
+    # Excel Online / OneDrive share links can often be made downloadable by adding download=1.
+    if "1drv.ms" in clean_url or "sharepoint.com" in clean_url:
+        clean_url += ("&" if "?" in clean_url else "?") + "download=1"
+
+    response = requests.get(clean_url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    content = response.content
+    if not content:
+        raise ValueError("Spreadsheet online tidak mengembalikan data.")
+
+    if file_type == "CSV":
+        try:
+            frame = pd.read_csv(io.BytesIO(content))
+        except UnicodeDecodeError:
+            frame = pd.read_csv(io.BytesIO(content), encoding="latin-1")
+    else:
+        frame = pd.read_excel(io.BytesIO(content), sheet_name=sheet_name if sheet_name else 0)
+
+    if isinstance(frame, dict):
+        frame = next(iter(frame.values()))
+    frame.columns = [str(c) for c in frame.columns]
+    searchable = frame.fillna("").astype(str).apply(lambda col: col.str.casefold())
+    return frame, searchable
+
+@st.cache_data(show_spinner="Membaca dataset Excel...")
+def load_excel(source_bytes):
+    frame = pd.read_excel(io.BytesIO(source_bytes))
+    frame.columns = [str(c) for c in frame.columns]
+    searchable = frame.fillna("").astype(str).apply(lambda col: col.str.casefold())
+    return frame, searchable
+
+def make_download(frame):
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        frame.to_excel(writer, index=False, sheet_name="Data")
+    return output.getvalue()
+
+def norm(series):
+    return series.fillna("").astype(str).str.strip().str.casefold()
+
+def sla_overdue(frame, col):
+    return norm(frame[col]).isin(["overdue", "over due", "late", "breach"])
+
+def get_resource_snapshot():
+    if psutil is None:
+        return None
+    try:
+        return {"ram": psutil.virtual_memory().percent, "cpu": psutil.cpu_percent(interval=None),
+                "ram_used": psutil.virtual_memory().used / (1024**3),
+                "ram_total": psutil.virtual_memory().total / (1024**3)}
+    except Exception:
+        return None
+
+st.sidebar.markdown("## 🔎 Smart Service")
+st.sidebar.caption("SLA Aging Monitor & Intelligent Search")
+st.sidebar.caption("Data dapat diambil langsung dari spreadsheet online.")
+pages = ["Dashboard Utama", "Monitoring SLA & Aging", "Search Engine", "Monitoring Resource", "Evaluasi Search Engine", "Data Explorer"]
+page = st.sidebar.radio("Navigasi", pages)
+source_mode = st.sidebar.radio(
+    "Sumber dataset",
+    ["Spreadsheet Online", "File Excel lokal", "Dataset bawaan"],
+    help="Pilih Spreadsheet Online untuk mengambil data langsung dari Google Sheets atau URL CSV/XLSX yang dapat diakses."
+)
+uploaded = None
+try:
+    if source_mode == "Spreadsheet Online":
+        online_url = st.sidebar.text_input(
+            "URL spreadsheet online",
+            value="https://docs.google.com/spreadsheets/d/e/2PACX-1vQW7HAQWByC3qadEF_WDrOCeZ-_UsoRVX6IZIUDTVUCUqURp2MLuioGIjyU46u-wvvgXo7mi6D7oL_5/pub?output=xlsx",
+            help="Sumber data utama yang diberikan. Google Sheets harus diatur sebagai Viewer untuk siapa saja yang memiliki link, atau dipublikasikan ke web."
+        )
+        online_type = st.sidebar.selectbox("Format spreadsheet", ["CSV", "Excel (XLSX)"])
+        sheet_name = ""
+        if online_type == "Excel (XLSX)":
+            sheet_name = st.sidebar.text_input("Nama sheet (opsional)", placeholder="Kosongkan untuk sheet pertama")
+        if st.sidebar.button("🔄 Ambil / Refresh Data Online", use_container_width=True):
+            load_online_spreadsheet.clear()
+        if not online_url.strip():
+            st.info("Masukkan URL spreadsheet online pada sidebar, lalu klik **Ambil / Refresh Data Online**.")
+            if DEFAULT_FILE.exists():
+                st.caption("Dataset bawaan tersedia sebagai pratinjau sementara.")
+                raw = DEFAULT_FILE.read_bytes()
+                source_name = DEFAULT_FILE.name + " (fallback lokal)"
+                df, search_frame = load_excel(raw)
+            else:
+                st.stop()
+        else:
+            df, search_frame = load_online_spreadsheet(online_url, "CSV" if online_type == "CSV" else "XLSX", sheet_name)
+            source_name = "Spreadsheet Online"
+    elif source_mode == "File Excel lokal":
+        uploaded = st.sidebar.file_uploader("Unggah dataset Excel", type=["xlsx", "xls"])
+        if uploaded is None:
+            st.info("Unggah file Excel melalui sidebar.")
+            st.stop()
+        raw = uploaded.getvalue()
+        source_name = uploaded.name
+        df, search_frame = load_excel(raw)
+    else:
+        if not DEFAULT_FILE.exists():
+            st.error("data_project.xlsx tidak ditemukan di folder aplikasi.")
+            st.stop()
+        raw, source_name = DEFAULT_FILE.read_bytes(), DEFAULT_FILE.name
+        df, search_frame = load_excel(raw)
+except Exception as exc:
+    st.error(f"Gagal mengambil atau membaca spreadsheet: {exc}")
+    st.markdown("""
+    **Periksa hal berikut:**
+    - Link spreadsheet benar dan dapat diakses oleh aplikasi.
+    - Google Sheets sudah dibagikan sebagai **Viewer – Anyone with the link**, atau dipublikasikan ke web.
+    - Pilihan format CSV/XLSX sesuai dengan URL.
+    - Untuk Excel Online/OneDrive, gunakan link berbagi yang mengizinkan unduhan.
+    """)
+    st.stop()
+
+for key, default in [("search_history", []), ("resource_history", []), ("sla_alert_seen", None)]:
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+total_rows, total_cols = df.shape
+st.markdown(f"""<div class="hero"><h1>Smart Service System</h1>
+<p>Monitoring SLA, Aging, performa Search Engine dan penggunaan sumber daya komputer · Dataset: {source_name}</p></div>""", unsafe_allow_html=True)
+
+# Prepare SLA view from the exact SLA status columns in supplied workbook.
+available_sla = [c for c in SLA_COLS if c in df.columns]
+status_col = "Status SF" if "Status SF" in df.columns else None
+active_mask = pd.Series(True, index=df.index)
+if status_col:
+    active_mask &= ~norm(df[status_col]).isin(["completed", "cancelled", "canceled"])
+if "Opportunity: Stage" in df.columns:
+    active_mask &= ~norm(df["Opportunity: Stage"]).isin(["cancellation", "cancelled", "canceled"])
+active_df = df.loc[active_mask].copy()
+
+def build_alerts(frame):
+    rows = []
+    for col in available_sla:
+        overdue = sla_overdue(frame, col)
+        subset = frame.loc[overdue].copy()
+        if not subset.empty:
+            subset["SLA Terlanggar"] = col
+            subset["Status SLA"] = subset[col]
+            rows.append(subset)
+    if rows:
+        out = pd.concat(rows, ignore_index=True)
+        identity = [c for c in ["Opp Number", "Work Order Number", "Account: Account Name", "Location Name"] if c in out.columns]
+        # Keep each SLA breach as its own alert because each SLA has a separate target.
+        return out, identity
+    return pd.DataFrame(), []
+
+if page == "Dashboard Utama":
+    st.subheader("Filter Dashboard")
+    # Filter dashboard berdasarkan PIC, nama project, dan periode Target RFS.
+    dashboard_df = df.copy()
+    date_col = "Target RFS" if "Target RFS" in dashboard_df.columns else ("Created Date" if "Created Date" in dashboard_df.columns else None)
+    if date_col:
+        dashboard_df["_DashboardDate"] = pd.to_datetime(dashboard_df[date_col], errors="coerce", dayfirst=True)
+    else:
+        dashboard_df["_DashboardDate"] = pd.NaT
+
+    f1, f2, f3, f4, f5 = st.columns(5)
+    pic_col = "PIC Project" if "PIC Project" in dashboard_df.columns else None
+    project_col = "Opportunity: Opportunity Name" if "Opportunity: Opportunity Name" in dashboard_df.columns else ("Project Type" if "Project Type" in dashboard_df.columns else None)
+
+    def filter_options(frame, col):
+        if not col:
+            return ["Semua"]
+        vals = frame[col].dropna().astype(str).str.strip()
+        vals = sorted(v for v in vals.unique().tolist() if v and v.casefold() not in ["nan", "none"])
+        return ["Semua"] + vals
+
+    selected_pic = f1.selectbox("PIC Project", filter_options(dashboard_df, pic_col), key="dash_pic")
+    selected_project = f2.selectbox("Project", filter_options(dashboard_df, project_col), key="dash_project")
+    years = sorted(dashboard_df["_DashboardDate"].dropna().dt.year.unique().tolist())
+    selected_year = f3.selectbox("Tahun", ["Semua"] + [str(int(y)) for y in years], key="dash_year")
+    months = list(range(1, 13))
+    month_names = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+    month_options = ["Semua"] + [f"{m:02d} - {month_names[m-1]}" for m in months]
+    selected_month = f4.selectbox("Bulan", month_options, key="dash_month")
+    selected_quarter = f5.selectbox("Quartal", ["Semua", "Q1", "Q2", "Q3", "Q4"], key="dash_quarter")
+
+    if selected_pic != "Semua" and pic_col:
+        dashboard_df = dashboard_df[dashboard_df[pic_col].fillna("").astype(str).str.strip() == selected_pic]
+    if selected_project != "Semua" and project_col:
+        dashboard_df = dashboard_df[dashboard_df[project_col].fillna("").astype(str).str.strip() == selected_project]
+    if selected_year != "Semua":
+        dashboard_df = dashboard_df[dashboard_df["_DashboardDate"].dt.year == int(selected_year)]
+    if selected_month != "Semua":
+        dashboard_df = dashboard_df[dashboard_df["_DashboardDate"].dt.month == int(selected_month[:2])]
+    if selected_quarter != "Semua":
+        quarter_num = int(selected_quarter[1])
+        dashboard_df = dashboard_df[dashboard_df["_DashboardDate"].dt.quarter == quarter_num]
+
+    dashboard_active_df = dashboard_df.copy()
+    if status_col:
+        dashboard_active_df = dashboard_active_df[~norm(dashboard_active_df[status_col]).isin(["completed", "cancelled", "canceled"])]
+    if "Opportunity: Stage" in dashboard_active_df.columns:
+        dashboard_active_df = dashboard_active_df[~norm(dashboard_active_df["Opportunity: Stage"]).isin(["cancellation", "cancelled", "canceled"])]
+
+    date_basis = date_col if date_col else "tanggal tidak tersedia"
+    st.caption(f"Periode berdasarkan: {date_basis} · Data sesuai filter: {len(dashboard_df):,} baris · Pekerjaan aktif: {len(dashboard_active_df):,} baris")
+    st.subheader("Ringkasan Operasional")
+    a,b,c,d = st.columns(4)
+    a.metric("Total baris sesuai filter", f"{len(dashboard_df):,}")
+    b.metric("Jumlah kolom", f"{total_cols:,}")
+    c.metric("Pekerjaan aktif", f"{len(dashboard_active_df):,}")
+    alerts, ident = build_alerts(dashboard_active_df)
+    d.metric("Peringatan SLA", f"{len(alerts):,}", delta="Per baris SLA yang overdue", delta_color="inverse")
+    st.markdown("### Status SLA dari dataset")
+    if available_sla:
+        cols = st.columns(len(available_sla))
+        for i, col in enumerate(available_sla):
+            count = int(sla_overdue(dashboard_active_df, col).sum())
+            cols[i].metric(f"Overdue · {col}", f"{count:,}")
+        chart = pd.DataFrame({"SLA": available_sla, "Overdue": [int(sla_overdue(dashboard_active_df,c).sum()) for c in available_sla]})
+        st.plotly_chart(px.bar(chart, x="SLA", y="Overdue", text="Overdue", title="Jumlah SLA Overdue pada pekerjaan aktif"), use_container_width=True)
+    else:
+        st.warning("Kolom SLA 7/9/16/30 hari tidak ditemukan pada dataset.")
+    if "Status SF" in dashboard_df:
+        counts=dashboard_df["Status SF"].fillna("(Kosong)").astype(str).value_counts().rename_axis("Status").reset_index(name="Jumlah")
+        st.plotly_chart(px.pie(counts,names="Status",values="Jumlah",hole=.45,title="Distribusi Status SF"),use_container_width=True)
+    st.markdown("### Data terbaru (berdasarkan Last Modified Date)")
+    if "Last Modified Date" in dashboard_df:
+        recent=dashboard_df.sort_values("Last Modified Date",ascending=False,na_position="last").head(10)
+    else: recent=dashboard_df.head(10)
+    st.dataframe(recent,use_container_width=True,hide_index=True)
+
+elif page == "Monitoring SLA & Aging":
+    st.subheader("Monitoring SLA & Aging")
+    st.caption("Aplikasi membaca indikator SLA yang sudah tersedia di spreadsheet: SLA 7 Days, SLA 9 Days, SLA 16 Days (BA), dan SLA 30 Days (BA). Status Overdue tidak dihitung ulang dengan ambang buatan.")
+    include_completed=st.checkbox("Sertakan pekerjaan Completed/Cancellation", value=False)
+    monitor_df=df.copy() if include_completed else active_df.copy()
+    if "Status SF" in monitor_df:
+        st.caption(f"Baris dipantau: {len(monitor_df):,} · Completed/Cancellation {'disertakan' if include_completed else 'dikecualikan'}")
+    if available_sla:
+        kpis=st.columns(len(available_sla))
+        for i,col in enumerate(available_sla):
+            over=int(sla_overdue(monitor_df,col).sum())
+            kpis[i].metric(col, f"{over:,} overdue", delta=f"{len(monitor_df)-over:,} tidak overdue", delta_color="normal")
+    alerts, _ = build_alerts(monitor_df)
+    if not alerts.empty:
+        st.error(f"⚠️ Ditemukan {len(alerts):,} pelanggaran SLA. Tinjau daftar peringatan di bawah.")
+        # User-visible notification when alert count changes during this session.
+        alert_key=f"{len(alerts)}-{source_name}"
+        if st.session_state.sla_alert_seen != alert_key:
+            st.toast(f"Peringatan: {len(alerts):,} baris SLA berstatus Overdue", icon="⚠️")
+            st.session_state.sla_alert_seen=alert_key
+        filter_sla=st.selectbox("Filter jenis SLA", ["Semua"]+available_sla)
+        if filter_sla!="Semua":
+            alerts=alerts[alerts["SLA Terlanggar"]==filter_sla]
+        preferred=[c for c in ["SLA Terlanggar","Opp Number","Opportunity: Opportunity Name","Work Order Number","Account: Account Name","Location Name","PIC Project","Status SF","Aging SLA (Tidak melihat hold)","Aging WO KPI (berjalan)","Target RFS","SLA PAD"] if c in alerts.columns]
+        st.dataframe(alerts[preferred],use_container_width=True,hide_index=True)
+        st.download_button("⬇️ Unduh daftar peringatan SLA (Excel)",make_download(alerts),"peringatan_sla_overdue.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    else:
+        st.success("Tidak ditemukan status Overdue pada kolom SLA yang tersedia untuk filter saat ini.")
+    st.markdown("### Ringkasan Aging")
+    aging_present=[c for c in AGING_COLS if c in monitor_df.columns]
+    if aging_present:
+        selected=st.selectbox("Pilih indikator Aging",aging_present)
+        values=pd.to_numeric(monitor_df[selected],errors="coerce").dropna()
+        if len(values):
+            x,y,z=st.columns(3)
+            x.metric("Rata-rata aging",f"{values.mean():.1f} hari")
+            y.metric("Aging tertinggi",f"{values.max():,.0f} hari")
+            y2=int((values>0).sum())
+            z.metric("Data dengan aging > 0",f"{y2:,}")
+            hist_data=pd.DataFrame({"Aging (hari)": values})
+            st.plotly_chart(px.histogram(hist_data,x="Aging (hari)",title=f"Distribusi {selected}",labels={"count":"Jumlah data"}),use_container_width=True)
+    st.info("Catatan: status SLA mengikuti kolom status pada spreadsheet. Aging numerik ditampilkan terpisah; aplikasi tidak menganggap nilai aging sebagai batas SLA baru.")
+
+elif page == "Search Engine":
+    st.subheader("Search Engine")
+    st.caption("Pencarian substring tanpa membedakan huruf besar/kecil pada dataset aktif.")
+    query=st.text_input("Masukkan kata kunci",placeholder="Contoh: Opp-136293, Completed, nama account, work order...")
+    scope=st.radio("Cakupan pencarian",["Seluruh kolom","Pilih kolom"],horizontal=True)
+    selected_cols=st.multiselect("Kolom pencarian",list(df.columns),default=list(df.columns[:min(8,len(df.columns))])) if scope=="Pilih kolom" else list(df.columns)
+    if query.strip():
+        before=get_resource_snapshot()
+        started=time.perf_counter()
+        term=query.strip().casefold()
+        if selected_cols:
+            matched=search_frame[selected_cols].apply(lambda col:col.str.contains(term,regex=False,na=False)).any(axis=1)
+            results=df.loc[matched].copy()
+        else: results=df.iloc[0:0].copy()
+        elapsed=(time.perf_counter()-started)*1000
+        after=get_resource_snapshot()
+        if before and after:
+            resource={"waktu":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"kata_kunci":query.strip(),
+                      "cpu_sebelum_pct":before["cpu"],"cpu_sesudah_pct":after["cpu"],
+                      "ram_sebelum_pct":before["ram"],"ram_sesudah_pct":after["ram"],
+                      "ram_digunakan_gb":after["ram_used"],"ram_total_gb":after["ram_total"]}
+            st.session_state.resource_history.append(resource)
+        st.session_state.search_history.append({"waktu":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"kata_kunci":query.strip(),
+            "waktu_ms":elapsed,"data_diperiksa":len(df),"hasil_ditemukan":len(results),"kolom":len(selected_cols)})
+        speed="Sangat cepat" if elapsed<100 else "Cepat" if elapsed<500 else "Cukup lama" if elapsed<=1500 else "Lambat"
+        a,b,c,d=st.columns(4)
+        a.metric("Waktu pencarian",f"{elapsed:.3f} ms")
+        b.metric("Waktu (detik)",f"{elapsed/1000:.6f}")
+        c.metric("Baris diperiksa",f"{len(df):,}")
+        d.metric("Hasil ditemukan",f"{len(results):,}")
+        st.info(f"Kecepatan pencarian: **{speed}**")
+        if after:
+            r1,r2,r3=st.columns(3)
+            r1.metric("CPU setelah pencarian",f"{after['cpu']:.1f}%")
+            r2.metric("RAM terpakai",f"{after['ram_used']:.2f} GB / {after['ram_total']:.2f} GB")
+            r3.metric("Persentase RAM",f"{after['ram']:.1f}%")
+        else:
+            st.warning("Pengukuran RAM/CPU tidak tersedia. Instal psutil: pip install psutil")
+        st.markdown("### Hasil Pencarian")
+        st.dataframe(results,use_container_width=True,hide_index=True)
+        if not results.empty:
+            st.download_button("⬇️ Unduh hasil (Excel)",make_download(results),"hasil_pencarian.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        else: st.warning("Tidak ada data yang cocok.")
+    else:
+        st.info("Masukkan kata kunci untuk mulai mencari.")
+
+elif page == "Monitoring Resource":
+    st.subheader("Monitoring Penggunaan RAM & Prosesor")
+    st.caption("Menampilkan snapshot penggunaan RAM dan CPU komputer saat pencarian dilakukan. Nilai CPU/RAM adalah penggunaan seluruh mesin, bukan hanya proses Streamlit.")
+    snap=get_resource_snapshot()
+    if snap:
+        a,b,c=st.columns(3)
+        a.metric("Penggunaan CPU saat ini",f"{snap['cpu']:.1f}%")
+        b.metric("RAM terpakai",f"{snap['ram_used']:.2f} GB")
+        c.metric("RAM total",f"{snap['ram_total']:.2f} GB")
+        st.progress(min(snap["ram"]/100,1),text=f"RAM digunakan {snap['ram']:.1f}%")
+    else:
+        st.warning("psutil belum tersedia. Jalankan: pip install psutil")
+    hist=pd.DataFrame(st.session_state.resource_history)
+    if hist.empty:
+        st.info("Belum ada data penggunaan resource. Lakukan pencarian pada menu Search Engine.")
+    else:
+        st.markdown("### Resource saat Search Engine digunakan")
+        st.dataframe(hist.iloc[::-1],use_container_width=True,hide_index=True)
+        chart=hist.reset_index(names="Urutan")
+        st.plotly_chart(px.line(chart,x="Urutan",y=["cpu_sesudah_pct","ram_sesudah_pct"],markers=True,
+            labels={"value":"Penggunaan (%)","variable":"Resource","Urutan":"Pencarian ke-"},title="CPU dan RAM setelah pencarian"),use_container_width=True)
+        st.download_button("⬇️ Unduh log resource (CSV)",hist.to_csv(index=False).encode("utf-8-sig"),"resource_monitor.csv","text/csv")
+
+elif page == "Evaluasi Search Engine":
+    st.subheader("Evaluasi Search Engine")
+    history=pd.DataFrame(st.session_state.search_history)
+    if history.empty: st.info("Belum ada riwayat pencarian pada sesi ini.")
+    else:
+        a,b,c,d=st.columns(4)
+        a.metric("Total pencarian",len(history))
+        b.metric("Rata-rata",f"{history.waktu_ms.mean():.3f} ms")
+        c.metric("Tercepat",f"{history.waktu_ms.min():.3f} ms")
+        d.metric("Terlama",f"{history.waktu_ms.max():.3f} ms")
+        chart=history.reset_index(names="Urutan")
+        st.plotly_chart(px.line(chart,x="Urutan",y="waktu_ms",markers=True,hover_data=["kata_kunci","hasil_ditemukan"],labels={"waktu_ms":"Waktu (ms)"}),use_container_width=True)
+        st.dataframe(history.iloc[::-1],use_container_width=True,hide_index=True)
+        st.download_button("⬇️ Unduh riwayat (CSV)",history.to_csv(index=False).encode("utf-8-sig"),"riwayat_pencarian.csv","text/csv")
+
+elif page == "Data Explorer":
+    st.subheader("Data Explorer")
+    chosen=st.selectbox("Filter berdasarkan kolom",["(Tanpa filter)"]+list(df.columns))
+    view=df
+    if chosen!="(Tanpa filter)":
+        vals=sorted(df[chosen].dropna().astype(str).unique().tolist())
+        val=st.selectbox("Pilih nilai",["(Semua nilai)"]+vals)
+        if val!="(Semua nilai)": view=view[df[chosen].astype(str)==val]
+    limit=st.selectbox("Jumlah baris",["100","500","1000","Semua"])
+    if limit!="Semua": view=view.head(int(limit))
+    st.write(f"Menampilkan {len(view):,} baris.")
+    st.dataframe(view,use_container_width=True,hide_index=True)
+    st.download_button("⬇️ Unduh data (Excel)",make_download(view),"data_explorer.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+st.sidebar.divider()
+st.sidebar.caption(f"Dataset aktif: {total_rows:,} baris × {total_cols:,} kolom")
